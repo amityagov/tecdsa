@@ -31,7 +31,8 @@ Damgård–Fujisaki (DF) parameters. The client `C` is a mobile app (iOS) or a n
 
 - Transport: network, push notifications, QR codes. The crate takes and returns bytes.
 - Secret storage: Keychain, Secure Enclave, HSM. It is a trait the application implements.
-- Key refresh and rotation, more than two parties, hardened derivation.
+- Refresh of both shares under the same client, more than two parties, hardened derivation. (Moving a
+  key to a new client, §6.4, is in scope.)
 - An external security audit. It is required before production use and is not part of this repository.
 
 ## 2. Hard constraints
@@ -260,6 +261,45 @@ pub struct ServerSign0; impl ServerSign0 { fn start(share, digest, ssid) -> (Ser
 pub struct ClientSign;  impl ClientSign  { fn respond(share, digest, ssid, SignMsg1) -> Result<SignMsg2> }
 impl ServerSign1 { fn finish(self, SignMsg2) -> Result<Signature /* r, s, recid */> }
 ```
+
+### 6.4 Moving a key to a new client (reshare)
+
+> **Not audited.** This protocol and its code (`reshare`, the reshare mode of key generation) have never
+> been reviewed by anyone. They are compiled only with the Cargo feature `dangerous-key-reshare`. Do not
+> protect real funds with them before an independent review.
+
+Gives a key `X = g^{x₁+x₂}` to a new client C′ with fresh shares of the same secret, without copying x₁.
+It is the additive redistribution of the reference implementation (`build_additive_add_user_data`,
+`decrypt_and_rebuild_private_share` in `mpc-lib`) for two parties, followed by an ordinary run of
+Protocol 2 with fixed shares. Module `reshare`.
+
+1. **C:** picks a₁ ← F\_q \ {0}, a₂ = x₁ − a₁; sends a₁ to C′ and a₂ to S.
+2. **S:** picks b₁ ← F\_q \ {0}, b₂ = x₂ − b₁; sends b₁ to C′ and keeps b₂.
+3. **C′:** target x₁′ = a₁ + b₁. **S:** target x₂″ = a₂ + b₂. Each side refuses a zero target.
+4. **Protocol 2 between C′ and S** (§6.2) with two changes: C′ uses x₁′ instead of sampling x₁, and S uses
+   x₂′ = x₂″ + q·t with t ← {−k+2, …, k−1}, k = ⌊2^{n\_x−1}/q⌋, instead of sampling x₂′. All messages and
+   proofs are those of §6.2. In addition, S in step 3 and C′ in step 4 refuse the result unless
+   X₁′·X₂″ = X, the key being moved; C′ takes X from a source it trusts, never from C or the pieces.
+
+Output: shares x₁′, x₂″ with x₁′ + x₂″ = x₁ + x₂, a new E under the same setup, a new `key_id`.
+
+**Security.**
+
+- Neither old party learns x₁′: C does not see b₁, S does not see a₁. Each piece alone is a uniform scalar.
+- A wrong piece, from a faulty or malicious party, only makes x₁′ + x₂″ ≠ x; the check X₁′·X₂″ = X
+  then aborts the run. The proofs ψ\_dlog and ψ\_dlenc keep their meaning: C′ knows x₁′, and E encrypts
+  the x₂′ of X₂″ with x₂′ ∈ ±2^{n\_x}. Who sent the wrong piece is not identified.
+- **Distribution of x₂′.** In key generation x₂′ is uniform on ±2^{n\_x}; the `ν_leak` bits above q hide
+  x₂ when bits of x₂′ leak. Here x₂′ mod q is fixed and x₂′ is uniform over its residue class inside
+  ±2^{n\_x} except for at most four values at the ends: the statistical distance from key generation
+  conditioned on the same residue is below 2/(k−1), about 2^{−62} for n\_x = 320. Every candidate is in
+  range, so there is no rejection and the time does not depend on the share.
+- The old shares and the old E are untouched and keep signing. Deleting them, when the old client is
+  not meant to keep the key, is the application's step.
+
+**Left to the application:** encrypting and authenticating the pieces between the parties, the
+server's check that the owner of the key asked for the move, deleting the old shares, and HD
+derivation with the chain code of the original key (the chain code of a share hashes E, which is new).
 
 ## 7. Zero-knowledge proofs
 

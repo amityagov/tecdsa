@@ -5,6 +5,8 @@ use rand_core::CryptoRng;
 use zeroize::ZeroizeOnDrop;
 
 use super::{ServerKeyShare, commitment, decode_client_tuple, tx_base};
+#[cfg(feature = "dangerous-key-reshare")]
+use crate::reshare::{ReshareTarget, lift_server_share};
 use crate::{
     arith::sbig::{SBig, SRange},
     curve::{decode_point, encode_point, is_identity, sbig_to_scalar},
@@ -33,11 +35,47 @@ impl ServerKeygen0 {
         setup: &SetupData,
         client_id: &[u8],
     ) -> Result<(ServerKeygen1, Vec<u8>)> {
+        Self::start_with(rng, params, setup, client_id, None)
+    }
+
+    /// Reshare mode (spec §6.4), **not audited**: the server's share is `target` instead of a
+    /// fresh sample (`x₂′ ≡ x₂″ mod q`, still in `±2^{n_x}`), and [`ServerKeygen1::on_msg2`]
+    /// refuses a client whose `X₁′` does not complete `target`'s public key.
+    #[cfg(feature = "dangerous-key-reshare")]
+    pub fn start_reshare<R: CryptoRng + ?Sized>(
+        rng: &mut R,
+        params: &Params,
+        setup: &SetupData,
+        client_id: &[u8],
+        target: &ReshareTarget,
+    ) -> Result<(ServerKeygen1, Vec<u8>)> {
+        let x2p = lift_server_share(rng, params, target.share())?;
+        Self::start_with(
+            rng,
+            params,
+            setup,
+            client_id,
+            Some((x2p, *target.public_key())),
+        )
+    }
+
+    /// `fixed`: the share `x₂′` and the key the run must produce, for a reshare; `None` samples
+    /// `x₂′` as key generation does.
+    fn start_with<R: CryptoRng + ?Sized>(
+        rng: &mut R,
+        params: &Params,
+        setup: &SetupData,
+        client_id: &[u8],
+        fixed: Option<(SBig, ProjectivePoint)>,
+    ) -> Result<(ServerKeygen1, Vec<u8>)> {
         let pk = setup.paillier_pk()?;
         let mut nonce = [0u8; 32];
         rng.fill_bytes(&mut nonce);
         let ssid = Ssid::keygen(setup.hash()?, &setup.server_id, client_id, &nonce)?;
-        let x2p = SBig::random_in(rng, SRange::pm_pow2(params.n_x()));
+        let (x2p, expected_x) = match fixed {
+            None => (SBig::random_in(rng, SRange::pm_pow2(params.n_x())), None),
+            Some((x2p, x_pub)) => (x2p, Some(x_pub)),
+        };
         let x2_pub = ProjectivePoint::GENERATOR * sbig_to_scalar(&x2p)?;
         let b = commitment(params, &ssid, &x2_pub);
         let msg = KgMsg1 {
@@ -52,6 +90,7 @@ impl ServerKeygen0 {
                 pk,
                 x2p,
                 x2_pub,
+                expected_x,
             },
             msg,
         ))
@@ -70,10 +109,14 @@ pub struct ServerKeygen1 {
     x2p: SBig,
     #[zeroize(skip)]
     x2_pub: ProjectivePoint,
+    /// The key a reshare must produce; `None` for an ordinary key generation.
+    #[zeroize(skip)]
+    expected_x: Option<ProjectivePoint>,
 }
 
 impl ServerKeygen1 {
     /// Steps 2–3: verifies `ψ_df*` and `ψ_dlog`, produces `KgMsg3` and the server's key share.
+    /// In reshare mode it also checks that `X₁′·X₂″` is the key being moved.
     pub fn on_msg2<R: CryptoRng + ?Sized>(
         self,
         rng: &mut R,
@@ -90,7 +133,7 @@ impl ServerKeygen1 {
         psi_df.verify(&tx_c, params, &client)?;
         psi_dlog.verify(&tx_c, params, &x1_pub)?;
         let x_pub = x1_pub + self.x2_pub;
-        if is_identity(&x_pub) {
+        if is_identity(&x_pub) || self.expected_x.is_some_and(|x| x != x_pub) {
             return Err(Error::VerificationFailed);
         }
 
@@ -134,6 +177,7 @@ impl ServerKeygen1 {
             pk: self.pk.clone(),
             x2p: self.x2p.clone(),
             x2_pub: self.x2_pub,
+            expected_x: self.expected_x,
         }
     }
 }

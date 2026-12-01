@@ -18,6 +18,11 @@ std = ["thiserror/std", "serde/std", "postcard/use-std"]
 getrandom = ["dep:getrandom"]
 # Variable-time backend for public-data operations on the server.
 vartime-dashu = ["std", "dep:dashu-int"]
+# Moving a key to a new client with fresh shares (module `reshare`, SPEC.md §6.4).
+# DANGEROUS: this code has never been audited, by anyone. It changes how key shares are
+# produced; a mistake here loses or leaks keys. Do not protect real funds with it before an
+# independent review of this feature.
+dangerous-key-reshare = []
 
 [dependencies]
 k256.workspace = true

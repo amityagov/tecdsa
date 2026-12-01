@@ -4,6 +4,27 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/); while the version is `0.x`, minor releases may
 break the API and the wire format.
 
+## [Unreleased]
+
+Adds moving a key to a new client; key generation, signing, the wire format and stored shares are
+unchanged.
+
+- `reshare` (`SPEC.md` §6.4), behind the Cargo feature `dangerous-key-reshare`. **This code has never
+  been audited, by anyone**; do not use it for real funds before an independent review. The old client and the server split their shares
+  (`ClientKeyShare::split_for_reshare`, `ServerKeyShare::split_for_reshare`), each new side sums its two
+  pieces into a `ReshareTarget`, and `ServerKeygen0::start_reshare` with `ClientKeygen0::on_msg1_reshare`
+  run Protocol 2 with those shares. The result signs under the same public key with fresh shares and a new
+  `E`; both sides refuse it unless `X₁′·X₂″` is the key being moved.
+- The server's integer share in a reshare is `x₂″ + q·t`, uniform over its residue class inside
+  `±2^{n_x}` up to a statistical distance below `2^{−62}`.
+- FFI, behind the feature `dangerous-key-reshare` of `tecdsa-ffi` (`key_reshare_enabled()` reports it):
+  `client_reshare_split` on the old phone returns its two pieces; `ClientReshare` on the new phone runs
+  the reshare key generation, needs a setup from `verify_pinned`, and stores the chain code of the
+  original key next to the share. `client_chain_code` returns that kept chain code when a wallet has one
+  (in every build), so derived addresses do not change. The pieces cross the FFI boundary and together
+  are the share: the application encrypts and authenticates each for its recipient, and deletes the old
+  shares when the old phone is not meant to keep the key.
+
 ## [0.3.0]
 
 **The stored share format changes.** The wire format, the setup encoding and its hash, keys and addresses

@@ -78,6 +78,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --workspace --release
+      - name: Clippy and tests of the unaudited reshare feature
+        run: |
+          cargo clippy --locked -p tecdsa-core -p tecdsa-ffi --all-targets --features tecdsa-ffi/dangerous-key-reshare -- -D warnings
+          cargo test --locked -p tecdsa-core --release --features dangerous-key-reshare reshare
+          cargo test --locked -p tecdsa-ffi --release --features dangerous-key-reshare --test e2e_reshare
       - name: Build without default features (no_std + alloc)
         run: cargo build --locked -p tecdsa-core --no-default-features
       - name: Duplicate RustCrypto versions

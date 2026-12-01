@@ -98,6 +98,7 @@ cargo build -p tecdsa-core --no-default-features
 | `std` | `std` support in the error, serde and postcard dependencies |
 | `getrandom` | OS randomness (`OsRng`) |
 | `vartime-dashu` | Variable-time `dashu-int` backend for public-data operations on the server |
+| `dangerous-key-reshare` | Moving a key to a new client with fresh shares (`reshare`, `docs/SPEC.md` §6.4). **Never audited, by anyone**; do not use it for real funds before an independent review. `tecdsa-ffi` has a feature of the same name for the phone side (`client_reshare_split`, `ClientReshare`) |
 
 ### Where to look for usage
 

@@ -30,6 +30,18 @@ pub fn bench_server_enabled() -> bool {
     cfg!(feature = "bench-server")
 }
 
+/// `true` when this library was built with the unaudited `dangerous-key-reshare` feature (moving
+/// a key to a new phone). It has never been audited, by anyone.
+#[uniffi::export]
+pub fn key_reshare_enabled() -> bool {
+    cfg!(feature = "dangerous-key-reshare")
+}
+
+#[cfg(feature = "dangerous-key-reshare")]
+mod reshare;
+#[cfg(feature = "dangerous-key-reshare")]
+pub use reshare::{ClientReshare, ClientReshareSplit, client_reshare_split};
+
 #[cfg(feature = "bench-server")]
 mod bench_server;
 #[cfg(feature = "bench-server")]
@@ -306,15 +318,27 @@ pub fn client_public_key(
     Ok(tecdsa_core::curve::encode_point(share.public_key()).to_vec())
 }
 
-/// Public chain code (32 bytes) of a stored wallet for HD derivation.
+/// Store key of the chain code a wallet keeps from the key it was moved from (reshare). A wallet
+/// from an ordinary key generation has none.
+pub(crate) fn chain_code_key(wallet_id: &str) -> String {
+    format!("tecdsa/chain-code/{wallet_id}")
+}
+
+/// Public chain code (32 bytes) of a stored wallet for HD derivation. For a wallet that received
+/// its key by a move to this phone it is the chain code of the original key, so the derived
+/// addresses do not change; this is read in every build, with the reshare feature or without.
 #[uniffi::export]
 pub fn client_chain_code(
     store: Arc<dyn SecretStore>,
     wallet_id: String,
     profile: Profile,
 ) -> Result<Vec<u8>, TecdsaError> {
-    let share = load_share(store, &wallet_id, profile)?;
-    Ok(share.chain_code().to_vec())
+    let share = load_share(store.clone(), &wallet_id, profile)?;
+    match store.get(chain_code_key(&wallet_id))? {
+        Some(kept) if kept.len() == 32 => Ok(kept),
+        Some(_) => Err(TecdsaError::InvalidInput),
+        None => Ok(share.chain_code().to_vec()),
+    }
 }
 
 /// BIP32 derivation request: chain code (32 bytes) and non-hardened child indices.
