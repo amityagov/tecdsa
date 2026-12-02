@@ -2,6 +2,9 @@
 //!
 //! The client share never crosses the FFI boundary: it is written to and read from the
 //! application's [`SecretStore`] (Keychain on iOS) inside this crate.
+//!
+//! The exception is the feature `dangerous-key-reshare`: `client_reshare_split` hands the share to the
+//! application in two pieces, so a build with it can export the share.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -318,27 +321,26 @@ pub fn client_public_key(
     Ok(tecdsa_core::curve::encode_point(share.public_key()).to_vec())
 }
 
-/// Store key of the chain code a wallet keeps from the key it was moved from (reshare). A wallet
-/// from an ordinary key generation has none.
-pub(crate) fn chain_code_key(wallet_id: &str) -> String {
-    format!("tecdsa/chain-code/{wallet_id}")
-}
-
-/// Public chain code (32 bytes) of a stored wallet for HD derivation. For a wallet that received
-/// its key by a move to this phone it is the chain code of the original key, so the derived
-/// addresses do not change; this is read in every build, with the reshare feature or without.
+/// Public chain code (32 bytes) of a stored wallet for HD derivation. A wallet that received its key
+/// by a move to this phone has the chain code of the original key.
 #[uniffi::export]
 pub fn client_chain_code(
     store: Arc<dyn SecretStore>,
     wallet_id: String,
     profile: Profile,
 ) -> Result<Vec<u8>, TecdsaError> {
-    let share = load_share(store.clone(), &wallet_id, profile)?;
-    match store.get(chain_code_key(&wallet_id))? {
-        Some(kept) if kept.len() == 32 => Ok(kept),
-        Some(_) => Err(TecdsaError::InvalidInput),
-        None => Ok(share.chain_code().to_vec()),
-    }
+    let share = load_share(store, &wallet_id, profile)?;
+    Ok(share.chain_code().to_vec())
+}
+
+/// Removes everything this crate stores for a wallet; does nothing if there is nothing. Without a
+/// backup or another pair of shares the key is lost.
+#[uniffi::export]
+pub fn client_delete_wallet(
+    store: Arc<dyn SecretStore>,
+    wallet_id: String,
+) -> Result<(), TecdsaError> {
+    Ok(ClientKeyShare::delete(&StoreAdapter(store), &wallet_id)?)
 }
 
 /// BIP32 derivation request: chain code (32 bytes) and non-hardened child indices.

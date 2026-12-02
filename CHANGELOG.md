@@ -6,24 +6,23 @@ break the API and the wire format.
 
 ## [Unreleased]
 
-Adds moving a key to a new client; key generation, signing, the wire format and stored shares are
+Adds moving a key to a new client. Key generation, signing, their wire format and their stored shares are
 unchanged.
 
 - `reshare` (`SPEC.md` §6.4), behind the Cargo feature `dangerous-key-reshare`. **This code has never
-  been audited, by anyone**; do not use it for real funds before an independent review. The old client and the server split their shares
-  (`ClientKeyShare::split_for_reshare`, `ServerKeyShare::split_for_reshare`), each new side sums its two
-  pieces into a `ReshareTarget`, and `ServerKeygen0::start_reshare` with `ClientKeygen0::on_msg1_reshare`
-  run Protocol 2 with those shares. The result signs under the same public key with fresh shares and a new
-  `E`; both sides refuse it unless `X₁′·X₂″` is the key being moved.
-- The server's integer share in a reshare is `x₂″ + q·t`, uniform over its residue class inside
-  `±2^{n_x}` up to a statistical distance below `2^{−62}`.
-- FFI, behind the feature `dangerous-key-reshare` of `tecdsa-ffi` (`key_reshare_enabled()` reports it):
-  `client_reshare_split` on the old phone returns its two pieces; `ClientReshare` on the new phone runs
-  the reshare key generation, needs a setup from `verify_pinned`, and stores the chain code of the
-  original key next to the share. `client_chain_code` returns that kept chain code when a wallet has one
-  (in every build), so derived addresses do not change. The pieces cross the FFI boundary and together
-  are the share: the application encrypts and authenticates each for its recipient, and deletes the old
-  shares when the old phone is not meant to keep the key.
+  been audited, by anyone**; do not use it for real funds before an independent review. The old client
+  splits its share (`ClientKeyShare::split_for_reshare`), the server starts the run
+  (`ServerKeyShare::start_reshare`) and the new client answers (`ClientKeygen0::on_msg1_reshare`). The result
+  signs under the same public key with fresh shares and a new `E`.
+- The chain code moves with the key: shares and pieces carry it, no call takes it as a value to store, and
+  the `ssid` binds it. A moved share is stored in the new format 3, which 0.3.0 cannot read; every build of
+  this version can.
+- The server's integer share in a reshare is `x₂″ + q·t`, uniform over its residue class inside `±2^{n_x}`
+  up to a statistical distance of about `2^{−62}`.
+- New: `KeyOrigin`, `origin()` on both shares, `ClientKeyShare::delete`; in the FFI `client_delete_wallet`.
+- FFI, behind the feature of the same name (`key_reshare_enabled()` reports it): `client_reshare_split` on
+  the old phone, `ClientReshare` on the new one (pinned setup only). The pieces cross the FFI boundary and
+  together are the share.
 
 ## [0.3.0]
 

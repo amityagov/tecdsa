@@ -127,6 +127,37 @@ fn chain_code(x_pub: &ProjectivePoint, e: &[u8]) -> [u8; 32] {
 const SHARE_VERSION_UNBOUND: u8 = 0x01;
 /// Share format that carries the hash of the setup the key was generated under.
 const SHARE_VERSION_BOUND: u8 = 0x02;
+/// Share format of a moved key (reshare): also carries the chain code of the original key.
+const SHARE_VERSION_MOVED: u8 = 0x03;
+
+/// What identifies a key for its addresses: the joint public key and the chain code. Moving the
+/// key to a new client (spec §6.4) keeps both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyOrigin {
+    pub public_key: ProjectivePoint,
+    pub chain_code: [u8; 32],
+}
+
+/// `ssid` of a run that produces a key: an ordinary key generation, or a reshare of `origin`.
+pub(crate) fn run_ssid(
+    sid: [u8; 32],
+    server_id: &[u8],
+    client_id: &[u8],
+    nonce: &[u8; 32],
+    origin: Option<&KeyOrigin>,
+) -> Result<Ssid> {
+    match origin {
+        None => Ssid::keygen(sid, server_id, client_id, nonce),
+        Some(o) => Ssid::reshare(
+            sid,
+            server_id,
+            client_id,
+            nonce,
+            &encode_point(&o.public_key),
+            &o.chain_code,
+        ),
+    }
+}
 
 /// `E ∈ Z*_{N²}` for the Paillier key of `setup`, with the exact encoded length.
 fn check_e_for_setup(e: &[u8], setup: &VerifiedSetup) -> Result<()> {
@@ -152,6 +183,10 @@ macro_rules! key_share {
             /// that has not been bound yet.
             #[zeroize(skip)]
             setup_hash: Option<[u8; 32]>,
+            /// Chain code of the original key, for a share made by a reshare; `None` for a share
+            /// of an ordinary key generation, whose chain code is the hash of `X` and `E`.
+            #[zeroize(skip)]
+            moved_chain_code: Option<[u8; 32]>,
         }
 
         impl core::fmt::Debug for $name {
@@ -166,12 +201,14 @@ macro_rules! key_share {
                 x_pub: ProjectivePoint,
                 e: Vec<u8>,
                 setup_hash: [u8; 32],
+                moved_chain_code: Option<[u8; 32]>,
             ) -> Self {
                 Self {
                     $field,
                     x_pub,
                     e,
                     setup_hash: Some(setup_hash),
+                    moved_chain_code,
                 }
             }
             /// Joint public key `X = X₁·X₂`.
@@ -182,9 +219,17 @@ macro_rules! key_share {
             pub fn e_bytes(&self) -> &[u8] {
                 &self.e
             }
-            /// Public chain code for HD derivation, identical on both sides.
+            /// Public chain code for HD derivation, identical on both sides. A reshare keeps it.
             pub fn chain_code(&self) -> [u8; 32] {
-                chain_code(&self.x_pub, &self.e)
+                self.moved_chain_code
+                    .unwrap_or_else(|| chain_code(&self.x_pub, &self.e))
+            }
+            /// The public key and the chain code of the key.
+            pub fn origin(&self) -> KeyOrigin {
+                KeyOrigin {
+                    public_key: self.x_pub,
+                    chain_code: self.chain_code(),
+                }
             }
             /// `SHA-256(X ‖ E)`, the `key_id` of sign sessions.
             pub fn key_id(&self) -> [u8; 32] {
@@ -231,31 +276,39 @@ macro_rules! key_share {
             }
             /// Explicit export for a `SecretStore`:
             /// `0x02 ‖ share(32) ‖ X(33) ‖ setup hash(32) ‖ E`, or the old
-            /// `0x01 ‖ share(32) ‖ X(33) ‖ E` while the share is not bound.
+            /// `0x01 ‖ share(32) ‖ X(33) ‖ E` while the share is not bound. A share made by a
+            /// reshare is `0x03 ‖ share(32) ‖ X(33) ‖ setup hash(32) ‖ chain code(32) ‖ E`.
             pub fn export_secret(&self) -> Zeroizing<Vec<u8>> {
-                let mut out = Zeroizing::new(Vec::with_capacity(1 + 32 + 33 + 32 + self.e.len()));
-                out.push(match self.setup_hash {
-                    Some(_) => SHARE_VERSION_BOUND,
-                    None => SHARE_VERSION_UNBOUND,
+                let mut out =
+                    Zeroizing::new(Vec::with_capacity(1 + 32 + 33 + 32 + 32 + self.e.len()));
+                // A moved share is always bound: a reshare makes it under a setup.
+                out.push(match (self.setup_hash, self.moved_chain_code) {
+                    (Some(_), Some(_)) => SHARE_VERSION_MOVED,
+                    (Some(_), None) => SHARE_VERSION_BOUND,
+                    (None, _) => SHARE_VERSION_UNBOUND,
                 });
                 out.extend_from_slice(&encode_scalar(&self.$field));
                 out.extend_from_slice(&encode_point(&self.x_pub));
                 if let Some(h) = &self.setup_hash {
                     out.extend_from_slice(h);
+                    if let Some(c) = &self.moved_chain_code {
+                        out.extend_from_slice(c);
+                    }
                 }
                 out.extend_from_slice(&self.e);
                 out
             }
-            /// Reads both formats. A share in the old format comes back unbound and cannot sign
+            /// Reads all formats. A share in the old format comes back unbound and cannot sign
             /// until [`Self::bind_setup`] is called.
             pub fn import_secret(bytes: &[u8], params: &Params) -> Result<Self> {
                 let elen = (2 * params.n_rsa as usize).div_ceil(8);
-                let hlen = match bytes.first() {
-                    Some(&SHARE_VERSION_UNBOUND) => 0,
-                    Some(&SHARE_VERSION_BOUND) => 32,
+                let (hlen, clen) = match bytes.first() {
+                    Some(&SHARE_VERSION_UNBOUND) => (0, 0),
+                    Some(&SHARE_VERSION_BOUND) => (32, 0),
+                    Some(&SHARE_VERSION_MOVED) => (32, 32),
                     _ => return Err(Error::InvalidEncoding),
                 };
-                if bytes.len() != 1 + 32 + 33 + hlen + elen {
+                if bytes.len() != 1 + 32 + 33 + hlen + clen + elen {
                     return Err(Error::InvalidEncoding);
                 }
                 let setup_hash = match hlen {
@@ -266,11 +319,20 @@ macro_rules! key_share {
                             .map_err(|_| Error::InvalidEncoding)?,
                     ),
                 };
+                let moved_chain_code = match clen {
+                    0 => None,
+                    _ => Some(
+                        bytes[98..130]
+                            .try_into()
+                            .map_err(|_| Error::InvalidEncoding)?,
+                    ),
+                };
                 Ok(Self {
                     $field: decode_scalar(&bytes[1..33])?,
                     x_pub: decode_point(&bytes[33..66])?,
-                    e: bytes[66 + hlen..].to_vec(),
+                    e: bytes[66 + hlen + clen..].to_vec(),
                     setup_hash,
+                    moved_chain_code,
                 })
             }
         }

@@ -14,7 +14,7 @@ use tecdsa_core::{
     hd::{HdPath, derive_child_public_key},
     keygen::{ServerKeyShare, ServerKeygen0},
     params::PARAMS_128,
-    reshare::{ResharePiece, ReshareTarget},
+    reshare::ServerBoundPiece,
     setup::{ServerSetupSecret, SetupData, server_setup},
     sign::ServerSign0,
 };
@@ -45,21 +45,22 @@ fn new_phone(
     rng: &mut Rand,
     data: &SetupData,
     setup: &Arc<ClientSetup>,
-    from_old: Vec<u8>,
-    server_target: &ReshareTarget,
-    from_server: Vec<u8>,
+    old_server: &ServerKeyShare,
+    split: &ClientReshareSplit,
     public_key: Vec<u8>,
     chain_code: Vec<u8>,
     store: &Arc<dyn SecretStore>,
 ) -> Result<(ServerKeyShare, KeygenResult), TecdsaError> {
-    let (s1, m1) =
-        ServerKeygen0::start_reshare(rng, &PARAMS_128, data, b"client-2", server_target).unwrap();
+    let piece = ServerBoundPiece::from_bytes(&split.to_server).unwrap();
+    let (s1, m1, from_server) = old_server
+        .start_reshare(rng, &PARAMS_128, data, b"client-2", &piece)
+        .unwrap();
     let kg = ClientReshare::start(
         setup.clone(),
         b"client-2".to_vec(),
         m1,
-        from_old,
-        from_server,
+        split.to_new_client.clone(),
+        from_server.to_bytes().to_vec(),
         public_key,
         chain_code,
     )?;
@@ -134,66 +135,45 @@ fn a_key_moves_to_a_new_phone_through_ffi() {
 
     // The old phone and the server split their shares.
     let split = client_reshare_split(old_store.clone(), "w1".into(), Profile::P128).unwrap();
-    assert_eq!(split.to_new_client.len(), 32);
-    assert_ne!(split.to_new_client, split.to_server);
-    let ss = old_server.split_for_reshare(&mut rng);
-    let server_target = ReshareTarget::new(
-        &ResharePiece::from_bytes(&split.to_server).unwrap(),
-        &ss.kept,
-        old_server.public_key(),
-    )
-    .unwrap();
-    let from_server = ss.to_new_client.to_bytes().to_vec();
+    let run =
+        |rng: &mut Rand, setup: &Arc<ClientSetup>, key, chain, store: &Arc<dyn SecretStore>| {
+            new_phone(rng, &data, setup, &old_server, &split, key, chain, store)
+        };
+    let mem = Arc::new(Mem::default());
+    let new_store: Arc<dyn SecretStore> = mem.clone();
 
-    // A setup that is not pinned is refused before anything runs.
-    let (_, m1) =
-        ServerKeygen0::start_reshare(&mut rng, &p, &data, b"client-2", &server_target).unwrap();
+    // Refused, with nothing stored: an unpinned setup, another key, another chain code.
     assert!(matches!(
-        ClientReshare::start(
-            unpinned,
-            b"client-2".to_vec(),
-            m1,
-            split.to_new_client.clone(),
-            from_server.clone(),
+        run(
+            &mut rng,
+            &unpinned,
             old.public_key.clone(),
             chain.clone(),
-        ),
-        Err(TecdsaError::SetupNotPinned)
-    ));
-
-    // The new phone is told another key: it refuses the result and stores nothing.
-    let other_store: Arc<dyn SecretStore> = Arc::new(Mem::default());
-    let other_key =
-        encode_point(&(*old_server.public_key() + k256::ProjectivePoint::GENERATOR)).to_vec();
-    assert!(matches!(
-        new_phone(
-            &mut rng,
-            &data,
-            &pinned,
-            split.to_new_client.clone(),
-            &server_target,
-            from_server.clone(),
-            other_key,
-            chain.clone(),
-            &other_store,
+            &new_store
         )
         .err(),
-        Some(TecdsaError::Verification)
+        Some(TecdsaError::SetupNotPinned)
     ));
+    let other_key =
+        encode_point(&(*old_server.public_key() + k256::ProjectivePoint::GENERATOR)).to_vec();
+    for (key, cc) in [
+        (other_key, chain.clone()),
+        (old.public_key.clone(), vec![9u8; 32]),
+    ] {
+        assert!(matches!(
+            run(&mut rng, &pinned, key, cc, &new_store).err(),
+            Some(TecdsaError::Verification)
+        ));
+    }
     assert!(matches!(
-        client_public_key(other_store.clone(), "w1".into(), Profile::P128),
+        client_public_key(new_store.clone(), "w1".into(), Profile::P128),
         Err(TecdsaError::NotFound)
     ));
 
     // The honest move.
-    let new_store: Arc<dyn SecretStore> = Arc::new(Mem::default());
-    let (new_server, res) = new_phone(
+    let (new_server, res) = run(
         &mut rng,
-        &data,
         &pinned,
-        split.to_new_client.clone(),
-        &server_target,
-        from_server.clone(),
         old.public_key.clone(),
         chain.clone(),
         &new_store,
@@ -201,7 +181,8 @@ fn a_key_moves_to_a_new_phone_through_ffi() {
     .unwrap();
     assert_eq!(res.public_key, old.public_key);
     assert_ne!(res.key_id, old.key_id);
-    // The new phone derives with the original chain code, so the addresses stay.
+    // Both new shares have the original chain code, so the addresses stay.
+    assert_eq!(new_server.chain_code().to_vec(), chain);
     assert_eq!(
         client_chain_code(new_store.clone(), "w1".into(), Profile::P128).unwrap(),
         chain
@@ -243,47 +224,38 @@ fn a_key_moves_to_a_new_phone_through_ffi() {
         None,
     );
 
-    // A second move into the same wallet changes nothing.
-    let before = new_store.get("tecdsa/chain-code/w1".into()).unwrap();
-    assert!(matches!(
-        new_phone(
-            &mut rng,
-            &data,
-            &pinned,
-            split.to_new_client.clone(),
-            &server_target,
-            from_server.clone(),
-            old.public_key.clone(),
-            vec![9u8; 32],
-            &new_store,
-        )
-        .err(),
-        Some(TecdsaError::AlreadyExists)
-    ));
-    assert_eq!(
-        new_store.get("tecdsa/chain-code/w1".into()).unwrap(),
-        before
-    );
+    // A move into a wallet that exists, moved or not, changes nothing.
+    let key = "tecdsa/client-share/w1".to_string();
+    for store in [&new_store, &old_store] {
+        let before = store.get(key.clone()).unwrap();
+        assert!(matches!(
+            run(
+                &mut rng,
+                &pinned,
+                old.public_key.clone(),
+                chain.clone(),
+                store
+            )
+            .err(),
+            Some(TecdsaError::AlreadyExists)
+        ));
+        assert_eq!(store.get(key.clone()).unwrap(), before);
+        assert_eq!(
+            client_chain_code(store.clone(), "w1".into(), Profile::P128).unwrap(),
+            chain
+        );
+    }
 
-    // A move into a wallet that has a share but no kept chain code fails and leaves no chain code.
-    assert!(matches!(
-        new_phone(
-            &mut rng,
-            &data,
-            &pinned,
-            split.to_new_client.clone(),
-            &server_target,
-            from_server,
-            old.public_key.clone(),
-            chain.clone(),
-            &old_store,
-        )
-        .err(),
-        Some(TecdsaError::AlreadyExists)
-    ));
-    assert_eq!(old_store.get("tecdsa/chain-code/w1".into()).unwrap(), None);
+    // Deleting the moved wallet leaves nothing a later key under the same id could pick up.
+    client_delete_wallet(new_store.clone(), "w1".into()).unwrap();
+    client_delete_wallet(new_store.clone(), "w1".into()).unwrap();
+    assert!(mem.0.lock().unwrap().is_empty());
+    let (s1, m1) = ServerKeygen0::start(&mut rng, &p, &data, b"client-2").unwrap();
+    let kg = ClientKeygen::start(pinned, b"client-2".to_vec(), m1).unwrap();
+    let (fresh, m3) = s1.on_msg2(&mut rng, &kg.msg2()).unwrap();
+    kg.finish(m3, "w1".into(), new_store.clone()).unwrap();
     assert_eq!(
-        client_chain_code(old_store, "w1".into(), Profile::P128).unwrap(),
-        chain
+        client_chain_code(new_store, "w1".into(), Profile::P128).unwrap(),
+        fresh.chain_code().to_vec()
     );
 }
