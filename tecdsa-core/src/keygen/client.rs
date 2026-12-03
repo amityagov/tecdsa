@@ -5,9 +5,12 @@ use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 
+#[cfg(feature = "dangerous-key-reshare")]
+use crate::reshare::{OldClientPiece, ServerPiece, combine};
+
 use super::{
-    ClientKeyShare, Clock, KEYGEN_TIMEOUT_MS, canonical_uint, commitment, encode_client_tuple,
-    tx_base,
+    ClientKeyShare, Clock, KEYGEN_TIMEOUT_MS, KeyOrigin, canonical_uint, commitment,
+    encode_client_tuple, run_ssid, tx_base,
 };
 use crate::{
     curve::{decode_point, encode_point, is_identity, random_nonzero_scalar},
@@ -39,6 +42,51 @@ impl ClientKeygen0 {
         client_id: &[u8],
         msg1: &[u8],
     ) -> Result<(ClientKeygen1, Vec<u8>)> {
+        Self::on_msg1_with(rng, clock, setup, client_id, msg1, None)
+    }
+
+    /// Reshare mode (spec §6.4), **not audited**: the client's share is the sum of its two pieces
+    /// instead of a fresh sample.
+    ///
+    /// The key and its chain code come from the pieces, which must agree with each other and with
+    /// `expected` (from a source the application trusts). `expected` is only compared: it cannot
+    /// put another key or chain code into the share.
+    #[cfg(feature = "dangerous-key-reshare")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_msg1_reshare<R: CryptoRng + ?Sized, C: Clock>(
+        rng: &mut R,
+        clock: &C,
+        setup: &VerifiedSetup,
+        client_id: &[u8],
+        msg1: &[u8],
+        from_old_client: &OldClientPiece,
+        from_server: &ServerPiece,
+        expected: &KeyOrigin,
+    ) -> Result<(ClientKeygen1, Vec<u8>)> {
+        if from_old_client.origin() != expected || from_server.origin() != expected {
+            return Err(Error::VerificationFailed);
+        }
+        let share = combine(from_old_client, from_server)?;
+        Self::on_msg1_with(
+            rng,
+            clock,
+            setup,
+            client_id,
+            msg1,
+            Some((&share, *expected)),
+        )
+    }
+
+    /// `fixed`: the share `x₁` and the key a reshare moves; `None` samples `x₁` as key generation
+    /// does.
+    fn on_msg1_with<R: CryptoRng + ?Sized, C: Clock>(
+        rng: &mut R,
+        clock: &C,
+        setup: &VerifiedSetup,
+        client_id: &[u8],
+        msg1: &[u8],
+        fixed: Option<(&Scalar, KeyOrigin)>,
+    ) -> Result<(ClientKeygen1, Vec<u8>)> {
         let params = *setup.params();
         let m1 = KgMsg1::decode(msg1, &params)?;
         let nonce: [u8; 32] = m1
@@ -50,9 +98,18 @@ impl ClientKeygen0 {
             m1.b.as_slice()
                 .try_into()
                 .map_err(|_| Error::InvalidEncoding)?;
-        let ssid = Ssid::keygen(setup.hash(), setup.server_id(), client_id, &nonce)?;
+        let ssid = run_ssid(
+            setup.hash(),
+            setup.server_id(),
+            client_id,
+            &nonce,
+            fixed.as_ref().map(|(_, o)| o),
+        )?;
 
-        let x1 = random_nonzero_scalar(rng);
+        let (x1, origin) = match fixed {
+            None => (random_nonzero_scalar(rng), None),
+            Some((x1, origin)) => (*x1, Some(origin)),
+        };
         let x1_pub = ProjectivePoint::GENERATOR * x1;
         let tuple = sample_df_client(rng, &params)?;
         let client = DfStatement::client(&tuple.n_hat, &tuple.t, &tuple.s1, &tuple.s2)?;
@@ -88,6 +145,7 @@ impl ClientKeygen0 {
             x1_pub,
             client,
             sent_at_ms: clock.now_ms(),
+            origin,
         };
         Ok((state, msg2))
     }
@@ -111,10 +169,14 @@ pub struct ClientKeygen1 {
     client: DfStatement,
     #[zeroize(skip)]
     sent_at_ms: u64,
+    /// The key a reshare moves; `None` for an ordinary key generation.
+    #[zeroize(skip)]
+    origin: Option<KeyOrigin>,
 }
 
 impl ClientKeygen1 {
-    /// Step 4: timer, `E ∈ Z*_{N²}`, `B = RO(ssid, S, X₂)`, `ψ_dlenc`.
+    /// Step 4: timer, `E ∈ Z*_{N²}`, `B = RO(ssid, S, X₂)`, `ψ_dlenc`; in reshare mode also
+    /// `X₁′·X₂″ = X`.
     pub fn on_msg3<C: Clock>(self, clock: &C, msg3: &[u8]) -> Result<ClientKeyShare> {
         let params = &self.params;
         if clock.now_ms().saturating_sub(self.sent_at_ms) > KEYGEN_TIMEOUT_MS {
@@ -138,10 +200,16 @@ impl ClientKeygen1 {
         };
         psi.verify(&tx_s, params, &stmt)?;
         let x_pub = self.x1_pub + x2_pub;
-        if is_identity(&x_pub) {
+        if is_identity(&x_pub) || self.origin.is_some_and(|o| o.public_key != x_pub) {
             return Err(Error::VerificationFailed);
         }
-        Ok(ClientKeyShare::new(self.x1, x_pub, m.e, self.ssid.sid()))
+        Ok(ClientKeyShare::new(
+            self.x1,
+            x_pub,
+            m.e,
+            self.ssid.sid(),
+            self.origin.map(|o| o.chain_code),
+        ))
     }
 }
 
@@ -157,6 +225,7 @@ impl ClientKeygen1 {
             x1_pub: self.x1_pub,
             client: self.client.clone(),
             sent_at_ms: self.sent_at_ms,
+            origin: self.origin,
         }
     }
 }

@@ -17,6 +17,8 @@ pub mod keygen;
 pub mod messages;
 pub mod paillier;
 pub mod params;
+#[cfg(feature = "dangerous-key-reshare")]
+pub mod reshare;
 pub mod rsa;
 pub mod setup;
 pub mod sign;

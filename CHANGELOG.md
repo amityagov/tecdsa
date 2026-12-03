@@ -4,6 +4,26 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/); while the version is `0.x`, minor releases may
 break the API and the wire format.
 
+## [Unreleased]
+
+Adds moving a key to a new client. Key generation, signing, their wire format and their stored shares are
+unchanged.
+
+- `reshare` (`SPEC.md` §6.4), behind the Cargo feature `dangerous-key-reshare`. **This code has never
+  been audited, by anyone**; do not use it for real funds before an independent review. The old client
+  splits its share (`ClientKeyShare::split_for_reshare`), the server starts the run
+  (`ServerKeyShare::start_reshare`) and the new client answers (`ClientKeygen0::on_msg1_reshare`). The result
+  signs under the same public key with fresh shares and a new `E`.
+- The chain code moves with the key: shares and pieces carry it, no call takes it as a value to store, and
+  the `ssid` binds it. A moved share is stored in the new format 3, which 0.3.0 cannot read; every build of
+  this version can.
+- The server's integer share in a reshare is `x₂″ + q·t`, uniform over its residue class inside `±2^{n_x}`
+  up to a statistical distance of about `2^{−62}`.
+- New: `KeyOrigin`, `origin()` on both shares, `ClientKeyShare::delete`; in the FFI `client_delete_wallet`.
+- FFI, behind the feature of the same name (`key_reshare_enabled()` reports it): `client_reshare_split` on
+  the old phone, `ClientReshare` on the new one (pinned setup only). The pieces cross the FFI boundary and
+  together are the share.
+
 ## [0.3.0]
 
 **The stored share format changes.** The wire format, the setup encoding and its hash, keys and addresses

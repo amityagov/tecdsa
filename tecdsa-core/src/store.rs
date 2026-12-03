@@ -35,6 +35,12 @@ fn put_new(store: &dyn SecretStore, key: &str, value: &[u8]) -> Result<()> {
 }
 
 impl ClientKeyShare {
+    /// Removes the client share of a wallet; does nothing if there is none. Without a backup or
+    /// another pair of shares the key is lost.
+    pub fn delete(store: &dyn SecretStore, wallet_id: &str) -> Result<()> {
+        store.delete(&client_key(wallet_id))
+    }
+
     /// Writes the share through `store` (explicit `export_secret`, spec §8.2).
     /// Fails with `AlreadyExists` if the wallet already has a client share.
     pub fn save(&self, store: &dyn SecretStore, wallet_id: &str) -> Result<()> {

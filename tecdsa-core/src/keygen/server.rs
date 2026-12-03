@@ -4,7 +4,7 @@ use k256::ProjectivePoint;
 use rand_core::CryptoRng;
 use zeroize::ZeroizeOnDrop;
 
-use super::{ServerKeyShare, commitment, decode_client_tuple, tx_base};
+use super::{KeyOrigin, ServerKeyShare, commitment, decode_client_tuple, run_ssid, tx_base};
 use crate::{
     arith::sbig::{SBig, SRange},
     curve::{decode_point, encode_point, is_identity, sbig_to_scalar},
@@ -33,11 +33,32 @@ impl ServerKeygen0 {
         setup: &SetupData,
         client_id: &[u8],
     ) -> Result<(ServerKeygen1, Vec<u8>)> {
+        Self::start_with(rng, params, setup, client_id, None)
+    }
+
+    /// `fixed`: the share `x₂′` and the key a reshare moves; `None` samples `x₂′` as key
+    /// generation does.
+    pub(crate) fn start_with<R: CryptoRng + ?Sized>(
+        rng: &mut R,
+        params: &Params,
+        setup: &SetupData,
+        client_id: &[u8],
+        fixed: Option<(SBig, KeyOrigin)>,
+    ) -> Result<(ServerKeygen1, Vec<u8>)> {
         let pk = setup.paillier_pk()?;
         let mut nonce = [0u8; 32];
         rng.fill_bytes(&mut nonce);
-        let ssid = Ssid::keygen(setup.hash()?, &setup.server_id, client_id, &nonce)?;
-        let x2p = SBig::random_in(rng, SRange::pm_pow2(params.n_x()));
+        let ssid = run_ssid(
+            setup.hash()?,
+            &setup.server_id,
+            client_id,
+            &nonce,
+            fixed.as_ref().map(|(_, o)| o),
+        )?;
+        let (x2p, origin) = match fixed {
+            None => (SBig::random_in(rng, SRange::pm_pow2(params.n_x())), None),
+            Some((x2p, origin)) => (x2p, Some(origin)),
+        };
         let x2_pub = ProjectivePoint::GENERATOR * sbig_to_scalar(&x2p)?;
         let b = commitment(params, &ssid, &x2_pub);
         let msg = KgMsg1 {
@@ -52,6 +73,7 @@ impl ServerKeygen0 {
                 pk,
                 x2p,
                 x2_pub,
+                origin,
             },
             msg,
         ))
@@ -70,10 +92,14 @@ pub struct ServerKeygen1 {
     x2p: SBig,
     #[zeroize(skip)]
     x2_pub: ProjectivePoint,
+    /// The key a reshare moves; `None` for an ordinary key generation.
+    #[zeroize(skip)]
+    origin: Option<KeyOrigin>,
 }
 
 impl ServerKeygen1 {
     /// Steps 2–3: verifies `ψ_df*` and `ψ_dlog`, produces `KgMsg3` and the server's key share.
+    /// In reshare mode it also checks that `X₁′·X₂″` is the key being moved.
     pub fn on_msg2<R: CryptoRng + ?Sized>(
         self,
         rng: &mut R,
@@ -90,7 +116,7 @@ impl ServerKeygen1 {
         psi_df.verify(&tx_c, params, &client)?;
         psi_dlog.verify(&tx_c, params, &x1_pub)?;
         let x_pub = x1_pub + self.x2_pub;
-        if is_identity(&x_pub) {
+        if is_identity(&x_pub) || self.origin.is_some_and(|o| o.public_key != x_pub) {
             return Err(Error::VerificationFailed);
         }
 
@@ -119,8 +145,13 @@ impl ServerKeygen1 {
             psi_dlenc: psi.encode(params)?,
         }
         .encode(params)?;
-        let share =
-            ServerKeyShare::new(sbig_to_scalar(&self.x2p)?, x_pub, e_bytes, self.ssid.sid());
+        let share = ServerKeyShare::new(
+            sbig_to_scalar(&self.x2p)?,
+            x_pub,
+            e_bytes,
+            self.ssid.sid(),
+            self.origin.map(|o| o.chain_code),
+        );
         Ok((share, msg3))
     }
 }
@@ -134,6 +165,7 @@ impl ServerKeygen1 {
             pk: self.pk.clone(),
             x2p: self.x2p.clone(),
             x2_pub: self.x2_pub,
+            origin: self.origin,
         }
     }
 }

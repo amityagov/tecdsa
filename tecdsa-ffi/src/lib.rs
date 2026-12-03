@@ -2,6 +2,9 @@
 //!
 //! The client share never crosses the FFI boundary: it is written to and read from the
 //! application's [`SecretStore`] (Keychain on iOS) inside this crate.
+//!
+//! The exception is the feature `dangerous-key-reshare`: `client_reshare_split` hands the share to the
+//! application in two pieces, so a build with it can export the share.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -29,6 +32,18 @@ uniffi::setup_scaffolding!();
 pub fn bench_server_enabled() -> bool {
     cfg!(feature = "bench-server")
 }
+
+/// `true` when this library was built with the unaudited `dangerous-key-reshare` feature (moving
+/// a key to a new phone). It has never been audited, by anyone.
+#[uniffi::export]
+pub fn key_reshare_enabled() -> bool {
+    cfg!(feature = "dangerous-key-reshare")
+}
+
+#[cfg(feature = "dangerous-key-reshare")]
+mod reshare;
+#[cfg(feature = "dangerous-key-reshare")]
+pub use reshare::{ClientReshare, ClientReshareSplit, client_reshare_split};
 
 #[cfg(feature = "bench-server")]
 mod bench_server;
@@ -306,7 +321,8 @@ pub fn client_public_key(
     Ok(tecdsa_core::curve::encode_point(share.public_key()).to_vec())
 }
 
-/// Public chain code (32 bytes) of a stored wallet for HD derivation.
+/// Public chain code (32 bytes) of a stored wallet for HD derivation. A wallet that received its key
+/// by a move to this phone has the chain code of the original key.
 #[uniffi::export]
 pub fn client_chain_code(
     store: Arc<dyn SecretStore>,
@@ -315,6 +331,16 @@ pub fn client_chain_code(
 ) -> Result<Vec<u8>, TecdsaError> {
     let share = load_share(store, &wallet_id, profile)?;
     Ok(share.chain_code().to_vec())
+}
+
+/// Removes everything this crate stores for a wallet; does nothing if there is nothing. Without a
+/// backup or another pair of shares the key is lost.
+#[uniffi::export]
+pub fn client_delete_wallet(
+    store: Arc<dyn SecretStore>,
+    wallet_id: String,
+) -> Result<(), TecdsaError> {
+    Ok(ClientKeyShare::delete(&StoreAdapter(store), &wallet_id)?)
 }
 
 /// BIP32 derivation request: chain code (32 bytes) and non-hardened child indices.

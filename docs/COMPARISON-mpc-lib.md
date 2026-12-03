@@ -36,8 +36,10 @@ paper from 2025-06-01, this code cites the version of 6 March 2026.
 
 ## Scope
 
-Only BAM is needed: 2-of-2 ECDSA (client + server) on secp256k1, plus HD derivation. CMP, EdDSA, FROST,
-other curves, add-user and redistribute are not implemented.
+Only BAM is needed: 2-of-2 ECDSA (client + server) on secp256k1, plus HD derivation and moving a key to
+a new client (`reshare`, `SPEC.md` §6.4: the additive split of `build_additive_add_user_data` followed by a
+key generation with fixed shares). CMP, EdDSA, FROST, other curves and redistribution to a new server are
+not implemented.
 
 ## HD derivation: implemented
 

@@ -11,6 +11,8 @@ pub const MAX_ID_LEN: usize = 256;
 pub enum SessionKind {
     Keygen = 0x01,
     Sign = 0x02,
+    /// Key generation that moves an existing key (spec §6.4).
+    Reshare = 0x03,
 }
 
 /// `(sid, server_id, client_id, kind, tail)`, canonically encoded by [`Ssid::encode`].
@@ -57,6 +59,23 @@ impl Ssid {
             SessionKind::Keygen,
             kg_nonce.to_vec(),
         )
+    }
+
+    /// Reshare: the nonce of `KgMsg1`, the key being moved and its chain code. Two parties that
+    /// disagree on either, or on the mode, fail each other's proofs.
+    pub fn reshare(
+        sid: [u8; 32],
+        server_id: &[u8],
+        client_id: &[u8],
+        kg_nonce: &[u8; 32],
+        x_pub: &[u8; 33],
+        chain_code: &[u8; 32],
+    ) -> Result<Self> {
+        let mut tail = Vec::with_capacity(32 + 33 + 32);
+        tail.extend_from_slice(kg_nonce);
+        tail.extend_from_slice(x_pub);
+        tail.extend_from_slice(chain_code);
+        Self::new(sid, server_id, client_id, SessionKind::Reshare, tail)
     }
 
     /// Sign: `key_id = SHA-256(X ‖ E)`, `digest = m`, the fresh `R₂` as the session id and the key

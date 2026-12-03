@@ -31,7 +31,8 @@ Damgård–Fujisaki (DF) parameters. The client `C` is a mobile app (iOS) or a n
 
 - Transport: network, push notifications, QR codes. The crate takes and returns bytes.
 - Secret storage: Keychain, Secure Enclave, HSM. It is a trait the application implements.
-- Key refresh and rotation, more than two parties, hardened derivation.
+- Refresh of both shares under the same client, more than two parties, hardened derivation. (Moving a
+  key to a new client, §6.4, is in scope.)
 - An external security audit. It is required before production use and is not part of this repository.
 
 ## 2. Hard constraints
@@ -261,6 +262,64 @@ pub struct ClientSign;  impl ClientSign  { fn respond(share, digest, ssid, SignM
 impl ServerSign1 { fn finish(self, SignMsg2) -> Result<Signature /* r, s, recid */> }
 ```
 
+### 6.4 Moving a key to a new client (reshare)
+
+> **Not audited.** This protocol and its code (`reshare`, the reshare mode of key generation) have never
+> been reviewed by anyone. They are compiled only with the Cargo feature `dangerous-key-reshare`. Do not
+> protect real funds with them before an independent review.
+
+Gives a key `X = g^{x₁+x₂}` to a new client C′ with fresh shares of the same secret, without copying x₁.
+It is the additive redistribution of the reference implementation (`build_additive_add_user_data`,
+`decrypt_and_rebuild_private_share` in `mpc-lib`) for two parties, followed by an ordinary run of
+Protocol 2 with fixed shares. Module `reshare`.
+
+A key has an origin: X and its chain code. Shares and pieces carry it; a reshare takes it from them and
+has no parameter for it. A piece is `0x01 ‖ role ‖ X(33) ‖ chain code(32) ‖ scalar(32)`, role 0x01 for a₁,
+0x02 for a₂, 0x03 for b₁.
+
+1. **C:** picks a₁ ← F\_q \ {0}, a₂ = x₁ − a₁; sends a₁ to C′ and a₂ to S.
+2. **S:** refuses a₂ with another origin than its share. Picks b₁ ← F\_q \ {0}, b₂ = x₂ − b₁ and starts
+   Protocol 2 (§6.2) with x₂″ = a₂ + b₂: instead of sampling, x₂′ = x₂″ + q·t with t ← {−k+2, …, k−1},
+   k = ⌊2^{n\_x−1}/q⌋. Sends KgMsg1 and b₁ to C′.
+3. **C′:** refuses a₁, b₁ unless both have the origin it expects (from a source it trusts; only
+   compared). Continues Protocol 2 with x₁′ = a₁ + b₁ instead of sampling x₁.
+4. All further messages and proofs are those of §6.2. Both sides refuse a zero share and refuse the result
+   unless X₁′·X₂″ = X.
+
+ssid = (sid, reshare, C′, nonce, X, chain code): the origin and the mode are in every proof, so sides that
+disagree on them, or a message of an ordinary key generation, fail the proofs.
+
+Output: shares x₁′, x₂″ with x₁′ + x₂″ = x₁ + x₂, a new E (the setup may be the old one or another), a new
+`key_id`, the same X and chain code. Both shares are stored in format 3 (§8.2).
+
+**Security.**
+
+- Neither old party learns x₁′: C does not see b₁, S does not see a₁. Each piece alone is a uniform scalar.
+- A wrong piece, from a faulty or malicious party, only makes x₁′ + x₂″ ≠ x; the check X₁′·X₂″ = X
+  then aborts the run. The proofs ψ\_dlog and ψ\_dlenc keep their meaning: C′ knows x₁′, and E encrypts
+  the x₂′ of X₂″ with x₂′ ∈ ±2^{n\_x}. Who sent the wrong piece is not identified.
+- **Distribution of x₂′.** In key generation x₂′ is uniform on ±2^{n\_x}; the `ν_leak` bits above q hide
+  x₂ when bits of x₂′ leak. Here x₂′ mod q is fixed and x₂′ is uniform over its residue class inside
+  ±2^{n\_x} except for at most four values at the ends: the statistical distance from key generation
+  conditioned on the same residue is below 2/(k−1), about 2^{−62} for n\_x = 320. Every candidate is in
+  range, so there is no rejection and the time does not depend on the share.
+- The chain code can be wrong only if C and S both say so and C′ expects it. C and S together hold the key
+  anyway. This needs authenticated pieces: a server that replaces a₁ chooses x₁′.
+
+**The old pair** (x₁, x₂) is untouched and keeps signing with the old E. There are two uses:
+
+- *A new user.* The old pair stays; S holds one share per user. S withdraws one user by erasing its share.
+- *Regenerating the shares.* The old pair must go. S enforces this: while its x₂ exists, in a backup too, a
+  leaked x₁ signs. S has its new share after KgMsg2, before C′ has stored its own, and C′ can still fail
+  (timeout, storage). Erase the old shares only after the new pair has made a signature. This use needs x₁:
+  it does not recover a lost share.
+
+In both uses the pieces a₂, b₁, b₂ are erased after the run. b₁ with x₂″, a₂ gives back x₂.
+
+**Left to the application:** encrypting and authenticating the pieces, with the session and the recipient in
+the envelope (a piece names only its key and role); the server's check that the owner of the key asked for
+the move; erasing the old shares.
+
 ## 7. Zero-knowledge proofs
 
 All seven proofs are Σ-protocols from section 5 of the paper, made non-interactive by Fiat–Shamir.
@@ -340,6 +399,8 @@ budgets below leave headroom. Measured results are in [`BENCHMARKS.md`](BENCHMAR
 - **Input validation:** every deserialized point is checked to be on the curve and not the identity,
   numbers are range-checked, elements of Z\*\_N² are coprime to N.
 - **Logs** contain no secrets or intermediate values.
+- A share made by a reshare (§6.4) is stored as format 3,
+  `0x03 ‖ share(32) ‖ X(33) ‖ sid(32) ‖ chain code(32) ‖ E`. 0.3.0 and earlier cannot read it.
 
 ### 8.3 Serialization and versioning
 
@@ -441,6 +502,7 @@ The ssid is encoded as one record and is always the first item of every transcri
 - `sid` = SHA-256(canonical bytes of `SetupData`); it doubles as the hash for pinning (FR-S8).
 - `server_id`, `client_id`: strings of up to 256 bytes, set by the application.
 - **keygen:** `kind = 0x01`, `kg_nonce` is 32 random bytes from the server in KgMsg1.
+- **reshare:** `kind = 0x03`, the nonce of KgMsg1, X (33 B) and the chain code (32 B) of the moved key.
 - **sign:** `kind = 0x02`, `key_id` = SHA-256(X ‖ E), digest m, R₂. R₂ is fresh in every session and serves as
   its unique id; no separate nonce is needed.
 
